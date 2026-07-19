@@ -1,3 +1,3 @@
-# Existing indexes
+# Existing DVD Rental indexes
 
-Placeholder for the dvdrental index inventory.
+Generated automatically after loading the database. Run `benchmarks/dvdrental/generate_existing_indexes.sh`; do not edit this catalog by hand.
