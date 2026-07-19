@@ -1,0 +1,1 @@
+-- Placeholder for the revenue-by-store workload query.

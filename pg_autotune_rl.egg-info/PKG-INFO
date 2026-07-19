@@ -1,0 +1,24 @@
+Metadata-Version: 2.4
+Name: pg-autotune-rl
+Version: 0.0.0
+Summary: Scaffold for a PostgreSQL autotuning reinforcement-learning project.
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: gymnasium>=0.29
+Requires-Dist: psycopg[binary]>=3.1
+Requires-Dist: PyYAML>=6.0
+Requires-Dist: numpy>=1.24
+Requires-Dist: pandas>=2.0
+Requires-Dist: matplotlib>=3.7
+Requires-Dist: dashscope>=1.20
+Requires-Dist: zhipuai>=2.1
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0; extra == "dev"
+Dynamic: license-file
+
+# pg-autotune-rl
+
+Repository scaffold for the planned RiVER-DB PostgreSQL autotuning research project.
+
+Implementation is intentionally deferred; this phase establishes only the installable project layout and placeholders.

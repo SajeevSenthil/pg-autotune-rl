@@ -1,0 +1,2 @@
+# Runtime dependencies are declared authoritatively in pyproject.toml.
+-e .

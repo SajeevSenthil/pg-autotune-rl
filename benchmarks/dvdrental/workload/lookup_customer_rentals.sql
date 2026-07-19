@@ -1,0 +1,1 @@
+-- Placeholder for the customer-rentals workload query.
