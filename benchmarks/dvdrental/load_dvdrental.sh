@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Placeholder for future dvdrental loading.
+#!/usr/bin/env bash
 # Loads Neon's official DVD Rental archive, creates Phase 0 extensions, and writes a clean snapshot.
 set -euo pipefail
 
@@ -17,15 +19,17 @@ docker container inspect "$CONTAINER_NAME" >/dev/null 2>&1 || { echo "Run script
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 trap 'rm -rf "$WORK_DIR"' EXIT
+
 curl --fail --location --retry 3 --output "$ARCHIVE" "$ARCHIVE_URL"
 unzip -q "$ARCHIVE" -d "$WORK_DIR"
+
 TAR_FILE="$(find "$WORK_DIR" -maxdepth 2 -type f -name 'dvdrental.tar' -print -quit)"
 [ -n "$TAR_FILE" ] || { echo "The Neon archive did not contain dvdrental.tar." >&2; exit 1; }
 
 docker exec "$CONTAINER_NAME" dropdb -U postgres --if-exists dvdrental
 docker exec "$CONTAINER_NAME" createdb -U postgres dvdrental
 docker cp "$TAR_FILE" "$CONTAINER_NAME:/tmp/dvdrental.tar"
-docker exec "$CONTAINER_NAME" pg_restore -v -U postgres -d dvdrental /tmp/dvdrental.tar
+docker exec "$CONTAINER_NAME" sh -c 'pg_restore -v -U postgres -d dvdrental /tmp/dvdrental.tar'
 docker exec "$CONTAINER_NAME" rm -f /tmp/dvdrental.tar
 docker exec "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U postgres -d dvdrental -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements; CREATE EXTENSION IF NOT EXISTS hypopg;' >/dev/null
 
