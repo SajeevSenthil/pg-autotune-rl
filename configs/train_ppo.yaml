@@ -1,1 +1,3 @@
-# Placeholder configuration for future PPO training.
+episodes: 20
+clip_epsilon: 0.2
+learning_rate: 0.0001

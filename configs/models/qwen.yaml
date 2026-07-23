@@ -1,1 +1,5 @@
-# Placeholder configuration for the future Qwen policy.
+model: qwen-plus
+api_key_env: DASHSCOPE_API_KEY
+temperature: 0.2
+max_tokens: 256
+log_dir: logs/qwen

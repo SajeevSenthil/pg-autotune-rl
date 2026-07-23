@@ -1,1 +1,1 @@
-"""Agent package placeholder."""
+"""Training loops and policy backbones."""

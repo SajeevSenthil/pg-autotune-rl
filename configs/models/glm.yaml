@@ -1,1 +1,5 @@
-# Placeholder configuration for the future GLM policy.
+model: glm-4-flash
+api_key_env: ZHIPUAI_API_KEY
+temperature: 0.2
+max_tokens: 256
+log_dir: logs/glm
