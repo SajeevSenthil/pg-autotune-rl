@@ -15,7 +15,8 @@ class DBSnapshot:
         target=f"/tmp/{self.dump_path.name}"
         self._run(["docker","cp",str(self.dump_path),f"{self.container_name}:{target}"])
         try:
-            self._run(["docker","exec",self.container_name,"dropdb","-U",self.user,"--if-exists",self.database_name])
+            # Episode restoration must not be blocked by a previous pgbench or psycopg session.
+            self._run(["docker","exec",self.container_name,"dropdb","-U",self.user,"--if-exists","--force",self.database_name])
             self._run(["docker","exec",self.container_name,"createdb","-U",self.user,self.database_name])
             self._run(["docker","exec",self.container_name,"pg_restore","--exit-on-error","-U",self.user,"-d",self.database_name,target])
         finally: self._run(["docker","exec",self.container_name,"rm","-f",target])

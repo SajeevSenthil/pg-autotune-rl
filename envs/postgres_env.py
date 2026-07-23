@@ -1,6 +1,5 @@
 """Gymnasium environment that executes real PostgreSQL tuning transitions."""
 from __future__ import annotations
-from pathlib import Path
 from typing import Any, Mapping
 try:
     import gymnasium as gym
@@ -27,17 +26,23 @@ class PostgresEnv(gym.Env):
         self.restore_on_reset=self.config.restore_on_reset if restore_on_reset is None else restore_on_reset; self.conn: Any | None=None; self.baseline: BenchmarkMetrics | None=None; self.steps=0
     def _connect(self) -> None:
         if psycopg is None: raise RuntimeError("Install psycopg[binary] to use PostgresEnv")
-        if self.conn: self.conn.close()
+        self.close()
         self.conn=psycopg.connect(host=self.config.host,port=self.config.port,dbname=self.config.database,user=self.config.user,password=self.config.password)
     def reset(self, *, seed: int | None=None, options: Mapping[str, Any] | None=None):
         super().reset(seed=seed)
-        if self.restore_on_reset: reset_to_snapshot(self.config.container_name, self.config.snapshot_path)
-        self._connect(); self.steps=0; self.baseline=self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds)
-        self.state_builder.add_benchmark_result(self.baseline.__dict__); return self.state_builder.build_state(self.conn)
+        # A prior episode connection would prevent dropdb during snapshot restoration.
+        self.close()
+        if self.restore_on_reset:
+            reset_to_snapshot(self.config.container_name, self.config.snapshot_path)
+        self._connect()
+        self.steps = 0
+        self.baseline = self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds)
+        self.state_builder.add_benchmark_result(self.baseline.__dict__)
+        return self.state_builder.build_state(self.conn)
     def step(self, action: Mapping[str, Any]):
         if self.conn is None or self.baseline is None: raise RuntimeError("Call reset() before step()")
         before=self.baseline; state_before=self.state_builder.build_state(self.conn)
-        result=self.action_space_engine.execute(self.conn,action,state=state_before)
+        result=self.action_space_engine.execute_action(self.conn, action, state=state_before)
         current=self.runner.run(self.config.workload,self.config.benchmark_clients,self.config.benchmark_seconds) if result.success else BenchmarkMetrics(0,0,0,False,error=result.message)
         reward=RawScoreCalculator().compute(before,current); self.state_builder.add_benchmark_result(current.__dict__); self.steps += 1
         state=self.state_builder.build_state(self.conn); terminated=self.steps >= self.config.max_steps; info={"action":result,"metrics":current,"reward_components":dict(reward.components),"raw_score":reward}
