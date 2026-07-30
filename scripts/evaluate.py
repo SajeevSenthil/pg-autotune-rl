@@ -1,16 +1,53 @@
-"""Evaluate a baseline against a real environment and append a CSV result."""
+"""Evaluate one baseline against the real PostgreSQL environment."""
 from __future__ import annotations
-import argparse,csv,importlib
+
+import argparse
+import csv
+import importlib
+import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from envs.postgres_env import PostgresEnv
+
+
+RESULT_FIELDS = ("setup", "avg_latency_ms", "tps", "cpu_pct", "memory_pct", "raw_reward", "calibrated_reward")
+
+
+def write_result(baseline: str, raw_reward: float, metrics: object, path: Path) -> None:
+    """Append the common comparison schema consumed by later evaluation phases."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    new_file = not path.exists()
+    with path.open("a", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=RESULT_FIELDS)
+        if new_file:
+            writer.writeheader()
+        writer.writerow({
+            "setup": baseline,
+            "avg_latency_ms": metrics.latency_avg,
+            "tps": metrics.tps,
+            "cpu_pct": metrics.cpu_pct,
+            "memory_pct": metrics.memory_pct,
+            "raw_reward": raw_reward,
+            # Baselines do not form a candidate group, so no RiVER calibration applies.
+            "calibrated_reward": raw_reward,
+        })
+
+
 def main() -> None:
-    p=argparse.ArgumentParser(); p.add_argument("--baseline",choices=("default_postgres","rule_based","ottertune_style"),required=True); args=p.parse_args(); env=PostgresEnv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--baseline", choices=("default_postgres", "rule_based", "ottertune_style"), required=True)
+    args = parser.parse_args()
+    env = PostgresEnv()
     try:
-        state=env.reset(); action=importlib.import_module(f"baselines.{args.baseline}").choose_action(state); _,raw,_,info=env.step(action); metrics=info["metrics"]
-        out=Path("experiments/results.csv"); new=not out.exists()
-        with out.open("a",newline="") as file:
-            writer=csv.DictWriter(file,fieldnames=["setup","avg_latency_ms","tps","cpu_pct","memory_pct","raw_reward","calibrated_reward"])
-            if new: writer.writeheader()
-            writer.writerow({"setup":args.baseline,"avg_latency_ms":metrics.latency_avg,"tps":metrics.tps,"cpu_pct":metrics.cpu_pct,"memory_pct":metrics.memory_pct,"raw_reward":raw,"calibrated_reward":raw})
-    finally: env.close()
-if __name__=="__main__": main()
+        _, raw_reward, _, info = importlib.import_module(f"baselines.{args.baseline}").run(env)
+        write_result(args.baseline, raw_reward, info["metrics"], ROOT / "experiments" / "results.csv")
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
