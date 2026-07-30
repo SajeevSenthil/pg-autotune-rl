@@ -10,7 +10,7 @@ import csv
 import json
 import random
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from envs.state_builder import state_to_prompt
 from reward.river_calibration import calibrate_group
@@ -72,12 +72,15 @@ class GRPOTrainer:
         except NotImplementedError:
             return {}
 
-    def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False) -> list[dict[str, Any]]:
+    def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False,
+              before_episode: Callable[[int], None] | None = None) -> list[dict[str, Any]]:
         if episodes < 0:
             raise ValueError("episodes must be non-negative")
         start = self.load_checkpoint() + 1 if resume else 0
         trace: list[dict[str, Any]] = []
         for episode in range(start, start + episodes):
+            if before_episode is not None:
+                before_episode(episode)
             state = self.env.reset()
             valid = self.env.action_space_engine.get_valid_actions(state)
             actions = self.policy.propose_actions(state_to_prompt(state), self.group_size, valid)
@@ -97,7 +100,8 @@ class GRPOTrainer:
                 chosen_metrics = metrics[selected]
             self._update(group)
             row = {"episode": episode, "raw_reward": scores[selected], "calibrated_reward": calibrated[selected],
-                   "tps": chosen_metrics.get("tps", 0.0), "avg_latency_ms": chosen_metrics.get("avg_latency_ms", 0.0)}
+                   "tps": chosen_metrics.get("tps", 0.0), "avg_latency_ms": chosen_metrics.get("avg_latency_ms", 0.0),
+                   "cpu_pct": chosen_metrics.get("cpu_pct", 0.0), "mem_pct": chosen_metrics.get("mem_pct", 0.0)}
             trace.append(row)
             self.save_checkpoint(episode)
         self._write_trace(trace, append=resume)
@@ -121,7 +125,7 @@ class GRPOTrainer:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         write_header = not append or not self.log_path.exists()
         with self.log_path.open("a" if append else "w", newline="", encoding="utf-8") as out:
-            writer = csv.DictWriter(out, fieldnames=["episode", "raw_reward", "calibrated_reward", "tps", "avg_latency_ms"])
+            writer = csv.DictWriter(out, fieldnames=["episode", "raw_reward", "calibrated_reward", "tps", "avg_latency_ms", "cpu_pct", "mem_pct"])
             if write_header:
                 writer.writeheader()
             writer.writerows(rows)
