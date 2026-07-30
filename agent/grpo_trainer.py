@@ -1,30 +1,127 @@
-"""GRPO orchestration: candidate evaluation, rank calibration, trace persistence."""
+"""Configurable, reproducible GRPO training orchestration.
+
+The policy adapters deliberately do not pretend hosted inference APIs support local
+gradient updates.  When a trainable policy supplies ``update``, this trainer passes it
+the clipped-objective batch; otherwise it still creates auditable rollouts and traces.
+"""
 from __future__ import annotations
+
 import csv
+import json
+import random
 from pathlib import Path
-from typing import Any
-from reward.river_calibration import calibrate_group
-from .rollout_buffer import RolloutBuffer, Transition
+from typing import Any, Mapping
+
 from envs.state_builder import state_to_prompt
+from reward.river_calibration import calibrate_group
+
+from .rollout_buffer import RolloutBuffer, Transition
+
 
 class GRPOTrainer:
-    def __init__(self, env: Any, policy: Any, group_size: int=4, log_path: str | Path="reward_trace.csv") -> None:
-        self.env,self.policy,self.group_size=env,policy,group_size; self.buffer=RolloutBuffer(); self.log_path=Path(log_path)
-    def train(self, episodes: int, dry_run: bool=False) -> list[dict[str, Any]]:
-        trace=[]
-        for episode in range(episodes):
-            state=self.env.reset(); candidates=self.env.action_space_engine.get_valid_actions(state)
-            actions=self.policy.propose_actions(state_to_prompt(state),self.group_size,candidates)
-            # Snapshot isolation means each action must be independently reset for honest scoring.
-            scores=[]; outcomes=[]
-            for action in actions:
-                state=self.env.reset(); _, raw, _, info=self.env.step(action); scores.append(raw); outcomes.append((state,action,info))
-            calibrated=calibrate_group(scores); chosen=max(range(len(scores)),key=scores.__getitem__)
-            for index,(state,action,info) in enumerate(outcomes): self.buffer.add(Transition(state,action,scores[index],calibrated[index],group_id=episode))
-            metrics=outcomes[chosen][2]["metrics"]; row={"episode":episode,"raw_reward":scores[chosen],"calibrated_reward":calibrated[chosen],"tps":metrics.tps,"avg_latency_ms":metrics.latency_avg}
+    def __init__(self, env: Any, policy: Any, group_size: int = 4,
+                 log_path: str | Path = "reward_trace.csv", *, clip_epsilon: float = .2,
+                 learning_rate: float = 1e-4, seed: int = 0,
+                 checkpoint_dir: str | Path = "checkpoints", calibration=calibrate_group) -> None:
+        if group_size < 1:
+            raise ValueError("group_size must be positive")
+        self.env, self.policy, self.group_size = env, policy, group_size
+        self.clip_epsilon, self.learning_rate, self.calibration = float(clip_epsilon), float(learning_rate), calibration
+        self.buffer, self.log_path = RolloutBuffer(), Path(log_path)
+        self.checkpoint_dir, self.seed = Path(checkpoint_dir), int(seed)
+        self.rng = random.Random(self.seed)
+
+    @classmethod
+    def from_config(cls, env: Any, policy: Any, config: Mapping[str, Any], **overrides: Any) -> "GRPOTrainer":
+        """Build a trainer from ``configs/train_grpo.yaml`` values."""
+        values = {"group_size": config.get("group_size", 4), "clip_epsilon": config.get("clip_epsilon", .2),
+                  "learning_rate": config.get("learning_rate", 1e-4), "seed": config.get("seed", 0),
+                  "checkpoint_dir": config.get("checkpoint_dir", "checkpoints")}
+        values.update(overrides)
+        return cls(env, policy, **values)
+
+    def _candidate_score(self, action: Mapping[str, Any], dry_run: bool) -> tuple[float, Mapping[str, float]]:
+        if dry_run:
+            # Stable synthetic scores exercise calibration without touching a database.
+            ordinal = sum(ord(char) for char in json.dumps(action, sort_keys=True)) % 17
+            return float(ordinal) / 100.0, {"tps": 100.0 + ordinal, "avg_latency_ms": 10.0 - ordinal / 10}
+        evaluator = getattr(self.env, "evaluate_candidate", None)
+        if evaluator is not None:
+            raw, metrics = evaluator(action)
+            return float(raw), metrics
+        # TODO(plan): generic environments have no non-mutating candidate evaluator;
+        # use isolated reset/step evaluation as a compatibility fallback.
+        self.env.reset()
+        _, raw, _, info = self.env.step(action)
+        return float(raw), self._metrics_dict(info.get("metrics", {}))
+
+    @staticmethod
+    def _metrics_dict(metrics: Any) -> Mapping[str, float]:
+        if isinstance(metrics, Mapping):
+            return metrics
+        return {"tps": float(getattr(metrics, "tps", 0.0)), "avg_latency_ms": float(getattr(metrics, "latency_avg", 0.0)),
+                "cpu_pct": float(getattr(metrics, "cpu_pct", 0.0) or 0.0), "mem_pct": float(getattr(metrics, "memory_pct", 0.0) or 0.0)}
+
+    def _update(self, group: list[Transition]) -> Mapping[str, float]:
+        batch = [{"state": item.state, "action": item.action, "advantage": item.advantage,
+                  "old_log_prob": item.log_prob, "clip_epsilon": self.clip_epsilon,
+                  "learning_rate": self.learning_rate} for item in group]
+        try:
+            result = self.policy.update(batch)
+            return dict(result or {})
+        except NotImplementedError:
+            return {}
+
+    def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False) -> list[dict[str, Any]]:
+        if episodes < 0:
+            raise ValueError("episodes must be non-negative")
+        start = self.load_checkpoint() + 1 if resume else 0
+        trace: list[dict[str, Any]] = []
+        for episode in range(start, start + episodes):
+            state = self.env.reset()
+            valid = self.env.action_space_engine.get_valid_actions(state)
+            actions = self.policy.propose_actions(state_to_prompt(state), self.group_size, valid)
+            scores, metrics = zip(*(self._candidate_score(action, dry_run) for action in actions))
+            calibrated = self.calibration(scores)
+            mean_reward = sum(calibrated) / len(calibrated)
+            group = [Transition(dict(state), dict(action), raw, cal, group_id=episode, episode_id=episode, advantage=cal - mean_reward)
+                     for action, raw, cal in zip(actions, scores, calibrated)]
+            for item in group:
+                self.buffer.add(item)
+            selected = max(range(len(actions)), key=lambda index: (calibrated[index], -index))
+            if not dry_run:
+                self.env.reset()
+                _, _, _, info = self.env.step(actions[selected])
+                chosen_metrics = self._metrics_dict(info.get("metrics", {}))
+            else:
+                chosen_metrics = metrics[selected]
+            self._update(group)
+            row = {"episode": episode, "raw_reward": scores[selected], "calibrated_reward": calibrated[selected],
+                   "tps": chosen_metrics.get("tps", 0.0), "avg_latency_ms": chosen_metrics.get("avg_latency_ms", 0.0)}
             trace.append(row)
-        self._write_trace(trace); return trace
-    def _write_trace(self, rows: list[dict[str,Any]]) -> None:
-        self.log_path.parent.mkdir(parents=True,exist_ok=True)
-        with self.log_path.open("w",newline="",encoding="utf-8") as out:
-            writer=csv.DictWriter(out,fieldnames=["episode","raw_reward","calibrated_reward","tps","avg_latency_ms"]); writer.writeheader(); writer.writerows(rows)
+            self.save_checkpoint(episode)
+        self._write_trace(trace, append=resume)
+        return trace
+
+    def save_checkpoint(self, episode: int) -> Path:
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        target = self.checkpoint_dir / "grpo_latest.json"
+        target.write_text(json.dumps({"episode": episode, "seed": self.seed, "buffer": self.buffer.state_dict()}, sort_keys=True), encoding="utf-8")
+        return target
+
+    def load_checkpoint(self) -> int:
+        target = self.checkpoint_dir / "grpo_latest.json"
+        if not target.is_file():
+            return -1
+        checkpoint = json.loads(target.read_text(encoding="utf-8"))
+        self.buffer.load_state_dict(checkpoint.get("buffer", {}))
+        return int(checkpoint["episode"])
+
+    def _write_trace(self, rows: list[dict[str, Any]], *, append: bool) -> None:
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = not append or not self.log_path.exists()
+        with self.log_path.open("a" if append else "w", newline="", encoding="utf-8") as out:
+            writer = csv.DictWriter(out, fieldnames=["episode", "raw_reward", "calibrated_reward", "tps", "avg_latency_ms"])
+            if write_header:
+                writer.writeheader()
+            writer.writerows(rows)

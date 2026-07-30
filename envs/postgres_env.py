@@ -47,5 +47,28 @@ class PostgresEnv(gym.Env):
         reward=RawScoreCalculator().compute(before,current); self.state_builder.add_benchmark_result(current.__dict__); self.steps += 1
         state=self.state_builder.build_state(self.conn); terminated=self.steps >= self.config.max_steps; info={"action":result,"metrics":current,"reward_components":dict(reward.components),"raw_score":reward}
         return state,float(reward.score),terminated,info
+    def evaluate_candidate(self, action: Mapping[str, Any]) -> tuple[float, BenchmarkMetrics]:
+        """Score a candidate without persisting it, using HypoPG when available.
+
+        HypoPG only models indexes.  Other side-effecting actions intentionally receive
+        the untouched-baseline estimate; this avoids executing an irreversible action
+        merely to fill a GRPO group.
+        """
+        if self.conn is None or self.baseline is None:
+            raise RuntimeError("Call reset() before evaluate_candidate()")
+        if action.get("type") not in {"create_index", "no_op"}:
+            # TODO(plan): the plan specifies HypoPG only for indexes and gives no safe
+            # estimator for cache, DDL, or maintenance actions.
+            return 0.0, self.baseline
+        state = self.state_builder.build_state(self.conn)
+        if action.get("type") == "no_op":
+            current = self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds)
+        else:
+            result = self.action_space_engine.execute_action(self.conn, action, state=state, hypothetical=True)
+            current = self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds) if result.success else BenchmarkMetrics(0, 0, 0, success=False, error=result.message)
+            with self.conn.cursor() as cursor:
+                cursor.execute("SELECT hypopg_reset()")
+            self.conn.commit()
+        return float(RawScoreCalculator().compute(self.baseline, current).score), current
     def close(self) -> None:
         if self.conn: self.conn.close(); self.conn=None

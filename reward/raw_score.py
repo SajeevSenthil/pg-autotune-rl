@@ -1,12 +1,30 @@
 """Normalized execution-score calculation for tuning actions."""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Mapping
 
 from .types import BenchmarkMetrics, RawScore
 
 DEFAULT_WEIGHTS = {"throughput": 0.5, "latency": 0.3, "p95_latency": 0.2,
                    "cpu": 0.0, "memory": 0.0, "disk_io": 0.0, "failure_penalty": 1.0}
+
+
+def load_reward_weights(path: str | Path | None = None) -> dict[str, float]:
+    """Load documented reward weights, falling back to stable project defaults.
+
+    Missing configuration is deliberately non-fatal so reward utilities remain usable
+    in lightweight unit tests and by callers embedding the environment elsewhere.
+    """
+    config_path = Path(path or Path(__file__).resolve().parents[1] / "configs" / "reward_weights.yaml")
+    if not config_path.is_file():
+        return dict(DEFAULT_WEIGHTS)
+    try:
+        import yaml
+        configured = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (ImportError, OSError, ValueError):
+        return dict(DEFAULT_WEIGHTS)
+    return {**DEFAULT_WEIGHTS, **{str(key): float(value) for key, value in configured.items()}}
 
 
 def _relative(before: float | None, after: float | None, higher_is_better: bool) -> float:
@@ -22,7 +40,7 @@ class RawScoreCalculator:
         weights.update({"throughput": legacy["tps_weight"]} if "tps_weight" in legacy else {})
         weights.update({"latency": legacy["latency_weight"]} if "latency_weight" in legacy else {})
         weights.update({"p95_latency": legacy["p95_weight"]} if "p95_weight" in legacy else {})
-        self.weights = {**DEFAULT_WEIGHTS, **weights}
+        self.weights = {**load_reward_weights(), **weights}
 
     def compute(self, baseline: BenchmarkMetrics, current: BenchmarkMetrics) -> RawScore:
         if not current.success:

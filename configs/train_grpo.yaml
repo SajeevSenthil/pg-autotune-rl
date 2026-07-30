@@ -2,3 +2,5 @@ episodes: 20
 group_size: 4
 clip_epsilon: 0.2
 learning_rate: 0.0001
+seed: 0
+checkpoint_dir: checkpoints/grpo

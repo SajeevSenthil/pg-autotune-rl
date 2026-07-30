@@ -12,16 +12,29 @@ from envs.action_space import ActionSpace
 logger=logging.getLogger(__name__)
 _JSON=re.compile(r"\{.*?\}", re.DOTALL)
 
+
+def _load_config(text: str) -> dict[str, Any]:
+    """Load YAML when installed, with a tiny scalar-only fallback for model configs."""
+    try:
+        import yaml
+        return yaml.safe_load(text) or {}
+    except ImportError:
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            result: dict[str, Any] = {}
+            for line in text.splitlines():
+                if ":" not in line or line.lstrip().startswith("#"):
+                    continue
+                key, value = (part.strip() for part in line.split(":", 1))
+                result[key] = json.loads(value) if value[:1] in {'"', "[", "{"} else (float(value) if "." in value else int(value) if value.isdigit() else value)
+            return result
+
 class BasePolicy(ABC):
     def __init__(self, config_path: str | Path, *, action_space: ActionSpace | None=None, log_dir: str | Path | None=None) -> None:
         self.config_path=Path(config_path)
         text=self.config_path.read_text()
-        try:
-            import yaml
-            self.config=yaml.safe_load(text) or {}
-        except ImportError:
-            # JSON is a YAML subset; this keeps dependency-light parser tests usable.
-            self.config=json.loads(text)
+        self.config = _load_config(text)
         self.action_space=action_space or ActionSpace()
         self.log_dir=Path(log_dir or self.config.get("log_dir", "logs/policy")); self.log_dir.mkdir(parents=True,exist_ok=True)
     @staticmethod
