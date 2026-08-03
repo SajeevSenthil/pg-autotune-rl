@@ -1,11 +1,11 @@
 """Typed in-memory rollout storage for PPO and GRPO."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 @dataclass(frozen=True)
 class Transition:
     """One replay item; IDs preserve both episode and GRPO-group boundaries."""
-    state: dict[str, Any]; action: dict[str, Any]; raw_reward: float; calibrated_reward: float; log_prob: float=0.0; group_id: int=0; episode_id: int=0; advantage: float=0.0
+    state: dict[str, Any]; action: dict[str, Any]; raw_reward: float; calibrated_reward: float; log_prob: float=0.0; group_id: int=0; episode_id: int=0; advantage: float=0.0; prompt: str=""; completion: str=""; token_ids: list[int]=field(default_factory=list)
 class RolloutBuffer:
     def __init__(self) -> None: self.transitions: list[Transition]=[]
     def add(self, transition: Transition) -> None: self.transitions.append(transition)

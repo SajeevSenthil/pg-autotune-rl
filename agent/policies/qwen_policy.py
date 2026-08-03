@@ -1,16 +1,45 @@
-"""DashScope adapter for Qwen chat completions."""
+"""Ollama adapter for local Qwen completions."""
 from __future__ import annotations
-import os
+import json
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
 from .base_policy import BasePolicy
 
+
 class QwenPolicy(BasePolicy):
-    def __init__(self, config_path: str | Path="configs/models/qwen.yaml", **kwargs: object) -> None: super().__init__(config_path, **kwargs)
+    def __init__(self, config_path: str | Path="configs/models/qwen.yaml", **kwargs: object) -> None:
+        super().__init__(config_path, **kwargs)
+
     def _complete(self, prompt: str) -> str:
-        try: from dashscope import Generation
-        except ImportError as exc: raise RuntimeError("Install dashscope to use QwenPolicy") from exc
-        api_key=os.getenv(self.config.get("api_key_env", "DASHSCOPE_API_KEY"))
-        if not api_key: raise RuntimeError("DASHSCOPE_API_KEY is required for Qwen inference")
-        response=Generation.call(api_key=api_key,model=self.config["model"],messages=[{"role":"user","content":prompt}],temperature=self.config.get("temperature",0.2),max_tokens=self.config.get("max_tokens",256),result_format="message")
-        if getattr(response,"status_code",200) != 200: raise RuntimeError(str(response))
-        return response.output.choices[0].message.content
+        """Request a non-streaming completion from the local Ollama server."""
+        payload = {
+            "model": self.config["model"],
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "temperature": self.config.get("temperature", 0.2),
+                "num_predict": self.config.get("max_tokens", 256),
+            },
+        }
+        endpoint = self.config.get("ollama_url", "http://localhost:11434/api/generate")
+        timeout = self.config.get("timeout_seconds", 120)
+        request = Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Ollama completion request failed: {exc}") from exc
+
+        if body.get("error"):
+            raise RuntimeError(f"Ollama completion request failed: {body['error']}")
+        completion = body.get("response")
+        if not isinstance(completion, str):
+            raise RuntimeError("Ollama response did not contain a text completion")
+        return completion

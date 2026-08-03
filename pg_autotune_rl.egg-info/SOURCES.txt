@@ -8,6 +8,7 @@ agent/rollout_buffer.py
 agent/policies/__init__.py
 agent/policies/base_policy.py
 agent/policies/glm_policy.py
+agent/policies/local_trainable_backend.py
 agent/policies/qwen_policy.py
 baselines/__init__.py
 baselines/default_postgres.py
@@ -18,6 +19,7 @@ envs/action_space.py
 envs/db_snapshot.py
 envs/postgres_env.py
 envs/state_builder.py
+envs/types.py
 pg_autotune_rl.egg-info/PKG-INFO
 pg_autotune_rl.egg-info/SOURCES.txt
 pg_autotune_rl.egg-info/dependency_links.txt
@@ -25,8 +27,16 @@ pg_autotune_rl.egg-info/requires.txt
 pg_autotune_rl.egg-info/top_level.txt
 reward/__init__.py
 reward/raw_score.py
+reward/reward_function.py
 reward/river_calibration.py
+reward/types.py
+tests/test_ablations.py
 tests/test_actions.py
+tests/test_baselines.py
 tests/test_env.py
+tests/test_environment.py
+tests/test_pgbench_runner.py
 tests/test_policies.py
 tests/test_reward.py
+tests/test_trainable_backend.py
+tests/test_trainers.py

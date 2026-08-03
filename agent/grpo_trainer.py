@@ -30,6 +30,7 @@ class GRPOTrainer:
         self.buffer, self.log_path = RolloutBuffer(), Path(log_path)
         self.checkpoint_dir, self.seed = Path(checkpoint_dir), int(seed)
         self.rng = random.Random(self.seed)
+        self.max_grad_norm = 1.0
 
     @classmethod
     def from_config(cls, env: Any, policy: Any, config: Mapping[str, Any], **overrides: Any) -> "GRPOTrainer":
@@ -63,6 +64,12 @@ class GRPOTrainer:
                 "cpu_pct": float(getattr(metrics, "cpu_pct", 0.0) or 0.0), "mem_pct": float(getattr(metrics, "memory_pct", 0.0) or 0.0)}
 
     def _update(self, group: list[Transition]) -> Mapping[str, float]:
+        backend = getattr(self.policy, "trainable_backend", None)
+        if backend is not None and all(item.token_ids for item in group):
+            return dict(backend.update_grpo([
+                {"prompt": item.prompt, "token_ids": item.token_ids, "old_log_prob": item.log_prob,
+                 "advantage": item.advantage} for item in group
+            ], clip_epsilon=self.clip_epsilon, learning_rate=self.learning_rate, max_grad_norm=self.max_grad_norm))
         batch = [{"state": item.state, "action": item.action, "advantage": item.advantage,
                   "old_log_prob": item.log_prob, "clip_epsilon": self.clip_epsilon,
                   "learning_rate": self.learning_rate} for item in group]
@@ -71,6 +78,12 @@ class GRPOTrainer:
             return dict(result or {})
         except NotImplementedError:
             return {}
+
+    def _training_samples(self, state: Mapping[str, Any], valid: list[dict[str, Any]]) -> Any | None:
+        sampler = getattr(self.policy, "propose_training_samples", None)
+        if not callable(sampler):
+            return None
+        return sampler(state_to_prompt(state), self.group_size, valid)
 
     def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False,
               before_episode: Callable[[int], None] | None = None) -> list[dict[str, Any]]:
@@ -83,12 +96,18 @@ class GRPOTrainer:
                 before_episode(episode)
             state = self.env.reset()
             valid = self.env.action_space_engine.get_valid_actions(state)
-            actions = self.policy.propose_actions(state_to_prompt(state), self.group_size, valid)
+            samples = self._training_samples(state, valid)
+            actions = [sample.action for sample in samples] if samples is not None else self.policy.propose_actions(state_to_prompt(state), self.group_size, valid)
             scores, metrics = zip(*(self._candidate_score(action, dry_run) for action in actions))
             calibrated = self.calibration(scores)
             mean_reward = sum(calibrated) / len(calibrated)
-            group = [Transition(dict(state), dict(action), raw, cal, group_id=episode, episode_id=episode, advantage=cal - mean_reward)
-                     for action, raw, cal in zip(actions, scores, calibrated)]
+            group = [Transition(dict(state), dict(action), raw, cal,
+                                log_prob=float(sample.old_log_prob) if samples is not None else 0.0,
+                                group_id=episode, episode_id=episode, advantage=cal - mean_reward,
+                                prompt=sample.prompt if samples is not None else "",
+                                completion=sample.completion if samples is not None else "",
+                                token_ids=list(sample.token_ids) if samples is not None else [])
+                     for action, raw, cal, sample in zip(actions, scores, calibrated, samples or [None] * len(actions))]
             for item in group:
                 self.buffer.add(item)
             selected = max(range(len(actions)), key=lambda index: (calibrated[index], -index))
@@ -110,7 +129,11 @@ class GRPOTrainer:
     def save_checkpoint(self, episode: int) -> Path:
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         target = self.checkpoint_dir / "grpo_latest.json"
-        target.write_text(json.dumps({"episode": episode, "seed": self.seed, "buffer": self.buffer.state_dict()}, sort_keys=True), encoding="utf-8")
+        backend = getattr(self.policy, "trainable_backend", None)
+        adapter_path = self.checkpoint_dir / "adapter"
+        if backend is not None:
+            backend.save_adapter(adapter_path)
+        target.write_text(json.dumps({"episode": episode, "seed": self.seed, "buffer": self.buffer.state_dict(), "adapter_path": str(adapter_path)}, sort_keys=True), encoding="utf-8")
         return target
 
     def load_checkpoint(self) -> int:
@@ -119,6 +142,14 @@ class GRPOTrainer:
             return -1
         checkpoint = json.loads(target.read_text(encoding="utf-8"))
         self.buffer.load_state_dict(checkpoint.get("buffer", {}))
+        adapter_path = checkpoint.get("adapter_path")
+        backend = getattr(self.policy, "trainable_backend", None)
+        if backend is None and adapter_path and Path(adapter_path).is_dir():
+            enable_backend = getattr(self.policy, "enable_trainable_backend", None)
+            if callable(enable_backend):
+                backend = enable_backend()
+        if backend is not None and adapter_path and Path(adapter_path).is_dir():
+            backend.load_adapter(adapter_path)
         return int(checkpoint["episode"])
 
     def _write_trace(self, rows: list[dict[str, Any]], *, append: bool) -> None:

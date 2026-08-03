@@ -6,11 +6,22 @@ import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
+from dataclasses import dataclass
 
 from envs.action_space import ActionSpace
 
 logger=logging.getLogger(__name__)
 _JSON=re.compile(r"\{.*?\}", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class TrainableActionSample:
+    """Parsed action plus the exact completion metadata needed by GRPO."""
+    action: dict[str, Any]
+    prompt: str
+    completion: str
+    token_ids: list[int]
+    old_log_prob: float
 
 
 def _load_config(text: str) -> dict[str, Any]:
@@ -37,6 +48,7 @@ class BasePolicy(ABC):
         self.config = _load_config(text)
         self.action_space=action_space or ActionSpace()
         self.log_dir=Path(log_dir or self.config.get("log_dir", "logs/policy")); self.log_dir.mkdir(parents=True,exist_ok=True)
+        self.trainable_backend: Any | None = None
     @staticmethod
     def build_prompt(state_prompt: str, valid_actions: Sequence[Mapping[str, Any]]) -> str:
         return ("You are a PostgreSQL tuning policy. Choose exactly one safe action from the supplied candidates. "
@@ -64,6 +76,31 @@ class BasePolicy(ABC):
                 try: actions.append(self._parse_action(self._complete(prompt+"\nRepair: output one valid candidate JSON only."),candidates))
                 except Exception: actions.append({"type":"no_op"})
         return actions
+    def enable_trainable_backend(self) -> Any:
+        """Opt in to local Hugging Face training without changing Ollama inference."""
+        if self.trainable_backend is None:
+            from .local_trainable_backend import LocalTrainablePolicyBackend
+            self.trainable_backend = LocalTrainablePolicyBackend(self.config_path)
+        return self.trainable_backend
+    def propose_training_samples(self, state_prompt: str, k: int, valid_actions: Sequence[Mapping[str, Any]] | None=None) -> list[TrainableActionSample]:
+        """Sample trainable completions while preserving BasePolicy validation semantics."""
+        if k < 1: raise ValueError("k must be positive")
+        backend=self.enable_trainable_backend(); candidates=list(valid_actions or [{"type":"no_op"}])
+        prompt=self.build_prompt(state_prompt,candidates); samples=[]
+        for _ in range(k):
+            completion, token_ids, old_log_prob = backend.generate_action_with_metadata(prompt)
+            try:
+                action=self._parse_action(completion,candidates)
+            except Exception:
+                repair_prompt=prompt+"\nRepair: output one valid candidate JSON only."
+                completion, token_ids, old_log_prob = backend.generate_action_with_metadata(repair_prompt)
+                try:
+                    action=self._parse_action(completion,candidates); prompt_for_sample=repair_prompt
+                except Exception:
+                    action={"type":"no_op"}; completion=json.dumps(action,separators=(",",":")); token_ids=[]; old_log_prob=0.0; prompt_for_sample=prompt
+                samples.append(TrainableActionSample(action,prompt_for_sample,completion,token_ids,float(old_log_prob))); continue
+            samples.append(TrainableActionSample(action,prompt,completion,token_ids,float(old_log_prob)))
+        return samples
     @abstractmethod
     def _complete(self, prompt: str) -> str: """Request one completion from the configured provider."""
     def update(self, batch: Any) -> Mapping[str, float]:

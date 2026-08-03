@@ -1,6 +1,8 @@
 import tempfile
 import unittest
+import json
 from pathlib import Path
+from unittest.mock import patch
 from agent.policies.base_policy import BasePolicy
 from agent.policies import GLMPolicy, QwenPolicy
 class _Policy(BasePolicy):
@@ -19,3 +21,61 @@ class PolicyTests(unittest.TestCase):
                 policy._complete = lambda prompt: "not JSON"  # type: ignore[method-assign]
                 self.assertEqual(policy.propose_actions("structured state", 1, [{"type": "no_op"}]), [{"type": "no_op"}])
             self.assertTrue((Path(directory) / "parse_failures.jsonl").is_file())
+
+    def test_qwen_policy_uses_ollama_generate_api(self):
+        class _Response:
+            def read(self):
+                return b'{"response":"{\\\"type\\\":\\\"no_op\\\"}"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "qwen.yaml"
+            config.write_text("model: configured-qwen\nollama_url: http://localhost:11434/api/generate\n")
+            policy = QwenPolicy(config, log_dir=directory)
+            with patch("agent.policies.qwen_policy.urlopen", return_value=_Response()) as mocked_urlopen:
+                self.assertEqual(policy._complete("choose an action"), '{"type":"no_op"}')
+
+            request = mocked_urlopen.call_args.args[0]
+            self.assertEqual(request.full_url, "http://localhost:11434/api/generate")
+            self.assertEqual(mocked_urlopen.call_args.kwargs["timeout"], 120)
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(
+                json.loads(request.data.decode("utf-8")),
+                {
+                    "model": "configured-qwen", "prompt": "choose an action", "stream": False,
+                    "options": {"temperature": 0.2, "num_predict": 256},
+                },
+            )
+
+    def test_glm_policy_uses_configured_ollama_generate_api(self):
+        class _Response:
+            def read(self):
+                return b'{"response":"completion"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "glm.yaml"
+            config.write_text(
+                "endpoint: http://localhost:11434/api/generate\nmodel: configured-glm\n"
+                "timeout: 31\ntemperature: 0.4\nmax_tokens: 99\n"
+            )
+            policy = GLMPolicy(config, log_dir=directory)
+            with patch("agent.policies.glm_policy.urlopen", return_value=_Response()) as mocked_urlopen:
+                self.assertEqual(policy._complete("choose an action"), "completion")
+
+            request = mocked_urlopen.call_args.args[0]
+            self.assertEqual(request.full_url, "http://localhost:11434/api/generate")
+            self.assertEqual(mocked_urlopen.call_args.kwargs["timeout"], 31)
+            self.assertEqual(
+                json.loads(request.data.decode("utf-8")),
+                {
+                    "model": "configured-glm", "prompt": "choose an action", "stream": False,
+                    "options": {"temperature": 0.4, "num_predict": 99},
+                },
+            )
