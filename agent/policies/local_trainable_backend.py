@@ -196,6 +196,10 @@ class LocalTrainablePolicyBackend:
                 group["lr"] = learning_rate
         return self.optimizer
 
+    def optimizer_for(self, learning_rate: float) -> Any:
+        """Return the LoRA-only optimizer for an external PPO update."""
+        return self._optimizer_for(learning_rate)
+
     def update_grpo(self, samples: Sequence[Mapping[str, Any]], *, clip_epsilon: float,
                     learning_rate: float, max_grad_norm: float = 1.0) -> Mapping[str, float]:
         """Apply one mean clipped-GRPO update to LoRA adapter parameters only."""
