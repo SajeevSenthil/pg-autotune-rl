@@ -108,12 +108,26 @@ class ActionSpace:
 
     def get_valid_actions(self, state: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Return concrete, currently valid actions derived from an observation."""
-        tables = [str(row["table"]) for row in state.get("table_statistics", []) if row.get("table")]
+        table_rows = [row for row in state.get("table_statistics", []) if row.get("table")]
+        tables = [str(row["table"]) for row in table_rows]
         indexed = self._documented_indexes | self._state_indexes(state)
         candidates: list[dict[str, Any]] = [{"type": "no_op"}]
-        candidates.extend({"type": action_type, "table": table} for table in tables for action_type in ("vacuum", "analyze"))
+        for row in table_rows:
+            table = str(row["table"])
+            if float(row.get("dead_rows", 0) or 0) > 0:
+                candidates.append({"type": "vacuum", "table": table})
+            # Older callers may not expose this PostgreSQL statistic yet; retain their
+            # previous action set while live observations only offer ANALYZE when due.
+            modifications = row.get("modifications_since_analyze")
+            if modifications is None or float(modifications or 0) > 0:
+                candidates.append({"type": "analyze", "table": table})
         candidates.extend({"type": "drop_index", "index_name": str(index["index"])} for index in state.get("indexes", []) if str(index.get("index", "")).startswith("rl_idx_"))
-        for item in state.get("index_candidates", []):
+        scan_pressure = {str(row["table"]): float(row.get("sequential_scans", 0) or 0) for row in table_rows}
+        ranked_indexes = sorted(
+            state.get("index_candidates", []),
+            key=lambda item: (-scan_pressure.get(str(item.get("table", "")), 0.0), str(item.get("table", "")), str(item.get("column", ""))),
+        )
+        for item in ranked_indexes[:12]:
             table, column = str(item.get("table", "")), str(item.get("column", ""))
             if _IDENTIFIER.fullmatch(table) and _IDENTIFIER.fullmatch(column) and (table, column) not in indexed:
                 candidates.append({"type": "create_index", "table": table, "column": column})

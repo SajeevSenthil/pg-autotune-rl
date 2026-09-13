@@ -26,3 +26,16 @@ checkpoints/
 # OS files
 .DS_Store
 Thumbs.db
+# Local virtual environments
+.venv-*/
+
+# Local model weights
+models/
+
+# Experiment outputs
+results_report/
+experiments/evaluation/
+
+# Local test/offload artifacts
+qwen_offload_test/
+

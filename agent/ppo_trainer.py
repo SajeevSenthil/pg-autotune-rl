@@ -4,7 +4,7 @@ from __future__ import annotations
 import random
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from envs.state_builder import state_to_prompt
 from .ppo_critic import StateValueCritic
@@ -110,14 +110,21 @@ class PPOTrainer:
                 critic.load_state_dict(saved["critic"]); self.critic_optimizer.load_state_dict(saved["optimizer"])
         return int(checkpoint["episode"])
 
-    def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False) -> list[float]:
+    def train(self, episodes: int, dry_run: bool = False, *, resume: bool = False,
+              progress_callback: Callable[[str, int, Mapping[str, Any]], None] | None = None) -> list[float]:
         rewards: list[float] = []
         start = self.load_checkpoint() + 1 if resume else 0
         for episode in range(start, start + episodes):
+            if progress_callback is not None:
+                progress_callback("starting", episode, {})
             state = self.env.reset(); valid = self.env.action_space_engine.get_valid_actions(state)
+            if progress_callback is not None:
+                progress_callback("generating", episode, {})
             samples = self._training_samples(state, valid)
             sample = samples[0] if samples is not None else None
             action = sample.action if sample is not None else self.policy.propose_actions(state_to_prompt(state), 1, valid)[0]
+            if progress_callback is not None:
+                progress_callback("evaluating", episode, {})
             if dry_run:
                 reward = float(sum(ord(char) for char in str(action)) % 17) / 100.0; done = True
             else:
@@ -134,10 +141,16 @@ class PPOTrainer:
                                     completion=sample.completion if sample is not None else "",
                                     token_ids=list(sample.token_ids) if sample is not None else [])
             self.buffer.add(transition); rewards.append(float(reward))
+            if progress_callback is not None:
+                progress_callback("updating", episode, {"action": action, "raw_reward": reward, "calibrated_reward": reward})
+            update_stats = {}
             if sample is not None:
-                self._update_trainable(transition, returns[0])
+                update_stats = self._update_trainable(transition, returns[0])
             else:
-                try: self.policy.update([{"state": state, "action": action, "advantage": advantages[0], "clip_epsilon": self.clip_epsilon, "learning_rate": self.learning_rate}])
+                try: update_stats = self.policy.update([{"state": state, "action": action, "advantage": advantages[0], "clip_epsilon": self.clip_epsilon, "learning_rate": self.learning_rate}]) or {}
                 except NotImplementedError: pass
+            if progress_callback is not None:
+                progress_callback("complete", episode, {"action": action, "raw_reward": reward,
+                                                         "calibrated_reward": reward, "grpo_loss": update_stats.get("loss")})
             self.save_checkpoint(episode)
         return rewards

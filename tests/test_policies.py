@@ -12,6 +12,33 @@ class PolicyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             config=Path(directory)/"model.yaml"; config.write_text("{}")
             self.assertEqual(_Policy(config,log_dir=directory).propose_actions("state",3,[{"type":"no_op"}]),[{"type":"no_op"}]*3)
+
+    def test_group_samples_rotate_candidate_order_without_expanding_it(self):
+        class _RecordingPolicy(_Policy):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs); self.prompts = []
+            def _complete(self, prompt):
+                self.prompts.append(prompt)
+                return '{"type":"no_op"}'
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "model.yaml"; config.write_text("{}")
+            policy = _RecordingPolicy(config, log_dir=directory)
+            valid = [{"type":"no_op"}, {"type":"analyze", "table":"film"}]
+            policy.propose_actions("state", 2, valid)
+            self.assertLess(policy.prompts[0].find('{"type":"no_op"}'), policy.prompts[0].find('{"type":"analyze","table":"film"}'))
+            self.assertLess(policy.prompts[1].find('{"type":"analyze","table":"film"}'), policy.prompts[1].find('{"type":"no_op"}'))
+
+    def test_common_parser_normalizes_qwen_action_alias_before_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "model.yaml"; config.write_text("{}")
+            policy = _Policy(config, log_dir=directory)
+            self.assertEqual(
+                policy._parse_action('{"action":"analyze","table":"actor"}', [{"type":"analyze","table":"actor"}]),
+                {"type":"analyze","table":"actor"},
+            )
+            with self.assertRaises(ValueError):
+                policy._parse_action('{"action":"repair","table":"actor"}', [{"type":"analyze","table":"actor"}])
     def test_provider_policies_share_validation_and_fallback(self):
         with tempfile.TemporaryDirectory() as directory:
             for policy_type, config_name in ((QwenPolicy, "qwen.yaml"), (GLMPolicy, "glm.yaml")):

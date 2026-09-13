@@ -1,10 +1,10 @@
 model: qwen2.5:7b
 ollama_url: http://localhost:11434/api/generate
-temperature: 0.2
-max_tokens: 256
+temperature: 0.7
+max_tokens: 32
 timeout_seconds: 120
 log_dir: logs/qwen
-hf_model_path: Qwen/Qwen2.5-7B-Instruct
+hf_model_path: ./models/Qwen2.5-1.5B-Instruct
 lora_rank: 16
 lora_alpha: 32
 lora_dropout: 0.05

@@ -6,6 +6,7 @@ implemented.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -41,8 +42,10 @@ class LocalTrainablePolicyBackend:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
         self.base_model = AutoModelForCausalLM.from_pretrained(
-            self.config["hf_model_path"], torch_dtype="auto"
+            self.config["hf_model_path"],
+            **self._model_loading_kwargs(),
         )
+        self.gradient_checkpointing_enabled = self._enable_gradient_checkpointing(self.base_model)
         self.base_model.to("cuda" if torch.cuda.is_available() else "cpu")
         adapter_config = LoraConfig(
             r=int(self.config["lora_rank"]),
@@ -69,6 +72,30 @@ class LocalTrainablePolicyBackend:
                 "to use LocalTrainablePolicyBackend."
             ) from exc
         return torch, AutoModelForCausalLM, AutoTokenizer, LoraConfig, TaskType, get_peft_model
+
+    @staticmethod
+    def _model_loading_kwargs() -> Mapping[str, Any]:
+        """Return the CPU-safe Hugging Face loading configuration.
+
+        ``low_cpu_mem_usage`` uses Transformers' Accelerate-backed meta-device
+        loading path: shard tensors are assigned directly to their final model
+        parameters instead of coexisting with a fully initialized model.  It
+        leaves the checkpoint dtype (BF16 for Qwen2.5-7B-Instruct) unchanged.
+        """
+        return {"torch_dtype": "auto", "low_cpu_mem_usage": True}
+
+    @staticmethod
+    def _enable_gradient_checkpointing(model: Any) -> bool:
+        """Enable standard activation checkpointing when the model supports it."""
+        enable = getattr(model, "gradient_checkpointing_enable", None)
+        if not callable(enable):
+            return False
+        model.config.use_cache = False
+        enable({"use_reentrant": False})
+        require_inputs = getattr(model, "enable_input_require_grads", None)
+        if callable(require_inputs):
+            require_inputs()
+        return True
 
     @classmethod
     def _validate_config(cls, config: Mapping[str, Any]) -> None:
@@ -125,6 +152,31 @@ class LocalTrainablePolicyBackend:
             completion_ids = generated[0, prompt_tokens:]
             old_log_prob = float(self.compute_log_probs(prompt, completion_ids).sum().item())
         return self.tokenizer.decode(completion_ids, skip_special_tokens=True), completion_ids.tolist(), old_log_prob
+
+    def candidate_log_probs(self, prompt: str, candidate_token_ids: Sequence[Sequence[int]], *, temperature: float) -> Any:
+        """Return the model's normalized log policy over the finite safe action set."""
+        if not candidate_token_ids:
+            raise ValueError("candidate_token_ids must not be empty")
+        scores = self._torch.stack([self.compute_log_probs(prompt, token_ids).sum() for token_ids in candidate_token_ids])
+        return self._torch.log_softmax(scores / temperature, dim=0)
+
+    def sample_candidate_action_with_metadata(self, prompt: str, valid_actions: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], str, list[int], float, list[list[int]], float]:
+        """Sample one exact valid candidate from Qwen's normalized finite policy.
+
+        This avoids free-text decoding and makes the behavior-policy probability used
+        by GRPO match the trainable action distribution exactly.
+        """
+        actions = [dict(action) for action in valid_actions]
+        if not actions:
+            raise ValueError("valid_actions must not be empty")
+        completions = [json.dumps(action, separators=(",", ":")) for action in actions]
+        candidate_token_ids = [self.tokenizer(text, add_special_tokens=False)["input_ids"] for text in completions]
+        temperature = max(float(self.config.get("temperature", 0.2)), 1e-6)
+        self.eval()
+        with self._torch.no_grad():
+            log_probs = self.candidate_log_probs(prompt, candidate_token_ids, temperature=temperature)
+            selected = int(self._torch.multinomial(log_probs.exp(), 1).item())
+        return actions[selected], completions[selected], list(candidate_token_ids[selected]), float(log_probs[selected].item()), candidate_token_ids, temperature
 
     def compute_log_probs(self, prompt: str, completion: str | Sequence[int] | Any) -> Any:
         """Return differentiable log-probabilities for completion tokens.
@@ -201,29 +253,57 @@ class LocalTrainablePolicyBackend:
         return self._optimizer_for(learning_rate)
 
     def update_grpo(self, samples: Sequence[Mapping[str, Any]], *, clip_epsilon: float,
-                    learning_rate: float, max_grad_norm: float = 1.0) -> Mapping[str, float]:
+                    learning_rate: float, max_grad_norm: float = 1.0) -> Mapping[str, float | bool | int]:
         """Apply one mean clipped-GRPO update to LoRA adapter parameters only."""
         if not samples:
             return {"loss": 0.0, "mean_ratio": 1.0, "grad_norm": 0.0}
         optimizer = self._optimizer_for(learning_rate)
         self.train()
-        objectives = []
+        optimizer.zero_grad(set_to_none=True)
+        losses = []
         ratios = []
         for sample in samples:
-            new_log_prob = self.compute_log_probs(sample["prompt"], sample["token_ids"]).sum()
+            candidate_token_ids = sample.get("candidate_token_ids") or []
+            if candidate_token_ids:
+                selected = next((index for index, token_ids in enumerate(candidate_token_ids) if list(token_ids) == list(sample["token_ids"])), None)
+                if selected is None:
+                    raise ValueError("Selected token IDs were absent from the candidate set")
+                new_log_prob = self.candidate_log_probs(
+                    sample["prompt"], candidate_token_ids,
+                    temperature=max(float(sample.get("sampling_temperature", 1.0)), 1e-6),
+                )[selected]
+            else:
+                new_log_prob = self.compute_log_probs(sample["prompt"], sample["token_ids"]).sum()
             ratio = self._torch.exp(new_log_prob - float(sample["old_log_prob"]))
             advantage = self._torch.as_tensor(float(sample["advantage"]), device=ratio.device)
             unclipped = ratio * advantage
             clipped = self._torch.clamp(ratio, 1 - clip_epsilon, 1 + clip_epsilon) * advantage
-            objectives.append(self._torch.minimum(unclipped, clipped))
+            objective = self._torch.minimum(unclipped, clipped)
+            losses.append(-objective)
             ratios.append(ratio.detach())
-        loss = -self._torch.stack(objectives).mean()
-        optimizer.zero_grad(set_to_none=True)
-        loss.backward()
         trainable = [parameter for parameter in self.model.parameters() if parameter.requires_grad]
+        before = [parameter.detach().clone() for parameter in trainable]
+        # At the behavior policy the scalar mean loss can be zero because GRPO
+        # advantages are centered.  Keeping this as a single tensor demonstrates
+        # that its computational graph (and its gradient) are still intact.
+        loss = self._torch.stack(losses).mean()
+        loss_requires_grad = bool(loss.requires_grad)
+        loss.backward()
         grad_norm = self._torch.nn.utils.clip_grad_norm_(trainable, max_grad_norm)
+        nonzero_gradients = sum(
+            int(parameter.grad is not None and bool(self._torch.count_nonzero(parameter.grad).item()))
+            for parameter in trainable
+        )
         optimizer.step()
+        deltas = [parameter.detach() - old for parameter, old in zip(trainable, before)]
+        changed = sum(int(bool(self._torch.count_nonzero(delta).item())) for delta in deltas)
+        max_abs_delta = max((float(delta.abs().max().item()) for delta in deltas), default=0.0)
+        delta_norm = float(self._torch.sqrt(sum(delta.float().square().sum() for delta in deltas)).item())
         if self.scheduler is not None:
             self.scheduler.step()
-        return {"loss": float(loss.detach().item()), "mean_ratio": float(self._torch.stack(ratios).mean().item()),
-                "grad_norm": float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm)}
+        return {"loss": float(loss.detach().item()), "loss_requires_grad": loss_requires_grad,
+                "mean_ratio": float(self._torch.stack(ratios).mean().item()),
+                "grad_norm": float(grad_norm.item() if hasattr(grad_norm, "item") else grad_norm),
+                "trainable_parameter_tensors": len(trainable), "nonzero_gradient_tensors": nonzero_gradients,
+                "changed_parameter_tensors": changed, "max_abs_parameter_delta": max_abs_delta,
+                "parameter_delta_norm": delta_norm}

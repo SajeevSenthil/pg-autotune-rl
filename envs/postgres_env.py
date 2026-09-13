@@ -48,27 +48,105 @@ class PostgresEnv(gym.Env):
         state=self.state_builder.build_state(self.conn); terminated=self.steps >= self.config.max_steps; info={"action":result,"metrics":current,"reward_components":dict(reward.components),"raw_score":reward}
         return state,float(reward.score),terminated,info
     def evaluate_candidate(self, action: Mapping[str, Any]) -> tuple[float, BenchmarkMetrics]:
-        """Score a candidate without persisting it, using HypoPG when available.
+        """Score a GRPO candidate without changing the database persistently.
 
-        HypoPG only models indexes.  Other side-effecting actions intentionally receive
-        the untouched-baseline estimate; this avoids executing an irreversible action
-        merely to fill a GRPO group.
+        Indexes retain the existing HypoPG + workload measurement path and ``no_op``
+        retains a normal workload measurement.  PostgreSQL cannot safely expose an
+        uncommitted DDL/configuration change to the separate pgbench connection (and
+        ``VACUUM`` cannot run in a rollback transaction), so remaining actions use the
+        conservative catalog/workload estimate returned by :meth:`_estimate_candidate`.
+        The estimate is converted to ``BenchmarkMetrics`` and scored by the ordinary
+        raw-score calculator, keeping GRPO candidates on the same reward scale.
         """
         if self.conn is None or self.baseline is None:
             raise RuntimeError("Call reset() before evaluate_candidate()")
-        if action.get("type") not in {"create_index", "no_op"}:
-            # TODO(plan): the plan specifies HypoPG only for indexes and gives no safe
-            # estimator for cache, DDL, or maintenance actions.
-            return 0.0, self.baseline
         state = self.state_builder.build_state(self.conn)
-        if action.get("type") == "no_op":
+        try:
+            candidate = self.action_space_engine.validate(action, state).as_dict()
+        except ValueError as exc:
+            failed = BenchmarkMetrics(0, 0, 0, success=False, error=str(exc))
+            return float(RawScoreCalculator().compute(self.baseline, failed).score), failed
+        if candidate["type"] not in {"create_index", "no_op"}:
+            current = self._estimate_candidate(candidate, state, self.baseline)
+            return float(RawScoreCalculator().compute(self.baseline, current).score), current
+        if candidate["type"] == "no_op":
             current = self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds)
         else:
-            result = self.action_space_engine.execute_action(self.conn, action, state=state, hypothetical=True)
+            result = self.action_space_engine.execute_action(self.conn, candidate, state=state, hypothetical=True)
             current = self.runner.run(self.config.workload, self.config.benchmark_clients, self.config.benchmark_seconds) if result.success else BenchmarkMetrics(0, 0, 0, success=False, error=result.message)
             with self.conn.cursor() as cursor:
                 cursor.execute("SELECT hypopg_reset()")
             self.conn.commit()
         return float(RawScoreCalculator().compute(self.baseline, current).score), current
+
+    @staticmethod
+    def _estimate_candidate(action: Mapping[str, Any], state: Mapping[str, Any], baseline: BenchmarkMetrics) -> BenchmarkMetrics:
+        """Return a conservative, non-mutating workload estimate for non-index actions.
+
+        Factors use only the observation captured before ranking: dead-tuple fraction
+        for maintenance, cache misses and requested delta for cache, scan mix for
+        index removal, table size/query references for partitioning and materialized
+        views, and query cost for parallelism.  They are deliberately capped at 15% so
+        estimated actions cannot swamp measured HypoPG/no-op candidates.
+        """
+        kind = str(action.get("type", ""))
+        tables = {str(row.get("table")): row for row in state.get("table_statistics", [])}
+        queries = list(state.get("query_statistics", []))
+        cache = state.get("cache_statistics", {})
+        impact = 0.0  # positive means lower latency / higher throughput
+
+        def table_pressure(table: object) -> tuple[float, float, float]:
+            row = tables.get(str(table), {})
+            live, dead = float(row.get("live_rows", 0) or 0), float(row.get("dead_rows", 0) or 0)
+            scans = float(row.get("sequential_scans", 0) or 0) + float(row.get("index_scans", 0) or 0)
+            return live, dead / max(live, 1.0), scans
+
+        if kind == "vacuum":
+            _, dead_fraction, _ = table_pressure(action.get("table"))
+            impact = min(.15, .02 + .60 * dead_fraction)
+        elif kind == "analyze":
+            live, _, scans = table_pressure(action.get("table"))
+            row = tables.get(str(action.get("table")), {})
+            # ``n_tup_ins`` is cumulative since statistics reset, so it made fresh
+            # snapshot tables look perpetually stale.  PostgreSQL's n_mod_since_analyze
+            # is the relevant signal for whether a new ANALYZE can improve plans.
+            modified_since_analyze = float(row.get("modifications_since_analyze", 0) or 0)
+            staleness = modified_since_analyze / max(live, 1.0)
+            scan_relevance = min(1.0, scans / 1_000.0)
+            impact = min(.08, .04 * min(1.0, staleness / .10) * scan_relevance)
+        elif kind == "set_cache_size":
+            miss_ratio = 1.0 - float(cache.get("cache_hit_ratio", 0.0) or 0.0)
+            delta = float(action.get("delta_mb", 0) or 0)
+            impact = min(.12, miss_ratio * min(abs(delta) / 512.0, 1.0) * .12) * (1 if delta >= 0 else -1)
+        elif kind == "toggle_parallel_execution":
+            expensive = sum(float(query.get("calls", 0) or 0) * float(query.get("average_execution_time_ms", 0) or 0) for query in queries)
+            enabled = bool(action.get("enabled"))
+            impact = min(.10, .01 + expensive / 100000.0) if enabled else (-.03 if expensive > 1000 else .01)
+        elif kind == "partition_table":
+            live, _, scans = table_pressure(action.get("table"))
+            referenced = sum(float(query.get("calls", 0) or 0) for query in queries if str(action.get("table", "")).lower() in str(query.get("query", "")).lower())
+            impact = min(.12, .01 + min(live / 1_000_000, .06) + min(scans / 100_000, .03) + min(referenced / 10_000, .02))
+        elif kind == "create_materialized_view":
+            query_text = str(action.get("query", "")).lower()
+            reuse = sum(float(query.get("calls", 0) or 0) * float(query.get("average_execution_time_ms", 0) or 0)
+                        for query in queries if query_text and query_text[:40] in str(query.get("query", "")).lower())
+            impact = min(.15, .01 + reuse / 100000.0)
+        elif kind == "drop_index":
+            index = next((item for item in state.get("indexes", []) if item.get("index") == action.get("index_name")), {})
+            table = index.get("table", "")
+            _, _, scans = table_pressure(table)
+            impact = -min(.15, .02 + scans / 100_000.0)
+        else:
+            # This is only reachable for a future schema-valid action type.
+            impact = -.01
+
+        impact = max(-.15, min(.15, impact))
+        return BenchmarkMetrics(
+            tps=max(0.01, baseline.tps * (1.0 + impact)),
+            latency_avg=max(.01, baseline.latency_avg * (1.0 - impact)),
+            latency_p95=max(.01, baseline.latency_p95 * (1.0 - impact)),
+            cpu_pct=baseline.cpu_pct, memory_pct=baseline.memory_pct,
+            disk_io=baseline.disk_io,
+        )
     def close(self) -> None:
         if self.conn: self.conn.close(); self.conn=None

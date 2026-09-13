@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from envs.action_space import ActionSpace
 
@@ -22,6 +22,8 @@ class TrainableActionSample:
     completion: str
     token_ids: list[int]
     old_log_prob: float
+    candidate_token_ids: list[list[int]] = field(default_factory=list)
+    sampling_temperature: float = 1.0
 
 
 def _load_config(text: str) -> dict[str, Any]:
@@ -52,7 +54,8 @@ class BasePolicy(ABC):
     @staticmethod
     def build_prompt(state_prompt: str, valid_actions: Sequence[Mapping[str, Any]]) -> str:
         return ("You are a PostgreSQL tuning policy. Choose exactly one safe action from the supplied candidates. "
-                "Return only a JSON object; do not include Markdown or explanation.\n\n"+state_prompt+
+                "Return only a JSON object using exactly the keys from one supplied candidate; the action name "
+                "must use the key \"type\", never \"action\". Do not include Markdown or explanation.\n\n"+state_prompt+
                 "\n\nValid candidates:\n"+json.dumps(list(valid_actions),separators=(",",":")))
     def _record_failure(self, raw: str, error: Exception | str) -> None:
         with (self.log_dir / "parse_failures.jsonl").open("a",encoding="utf-8") as handle:
@@ -60,7 +63,13 @@ class BasePolicy(ABC):
     def _parse_action(self, raw: str, valid_actions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         candidate_text=next(iter(_JSON.findall(raw)),raw)
         try:
-            action=json.loads(candidate_text); self.action_space.validate(action)
+            action=json.loads(candidate_text)
+            # Qwen occasionally labels the action discriminator as ``action``.
+            # Normalize only that unambiguous alias before schema and candidate checks.
+            if isinstance(action, dict) and "type" not in action and isinstance(action.get("action"), str):
+                action = {**action, "type": action["action"]}
+                del action["action"]
+            self.action_space.validate(action)
             # Candidate membership prevents a model from inventing potentially expensive SQL.
             if action not in valid_actions: raise ValueError("Action was not one of the supplied candidates")
             return action
@@ -69,8 +78,12 @@ class BasePolicy(ABC):
     def propose_actions(self, state_prompt: str, k: int, valid_actions: Sequence[Mapping[str, Any]] | None=None) -> list[dict[str, Any]]:
         if k < 1: raise ValueError("k must be positive")
         candidates=list(valid_actions or [{"type":"no_op"}])
-        prompt=self.build_prompt(state_prompt,candidates); actions=[]
-        for _ in range(k):
+        actions=[]
+        for sample_index in range(k):
+            # Position bias otherwise makes a group of independent completions copy
+            # the same candidate fragment.  The set itself is unchanged.
+            ordered_candidates = candidates[sample_index % len(candidates):] + candidates[:sample_index % len(candidates)]
+            prompt=self.build_prompt(state_prompt,ordered_candidates)
             try: actions.append(self._parse_action(self._complete(prompt),candidates))
             except Exception:
                 try: actions.append(self._parse_action(self._complete(prompt+"\nRepair: output one valid candidate JSON only."),candidates))
@@ -86,8 +99,15 @@ class BasePolicy(ABC):
         """Sample trainable completions while preserving BasePolicy validation semantics."""
         if k < 1: raise ValueError("k must be positive")
         backend=self.enable_trainable_backend(); candidates=list(valid_actions or [{"type":"no_op"}])
-        prompt=self.build_prompt(state_prompt,candidates); samples=[]
-        for _ in range(k):
+        samples=[]
+        for sample_index in range(k):
+            ordered_candidates = candidates[sample_index % len(candidates):] + candidates[:sample_index % len(candidates)]
+            prompt=self.build_prompt(state_prompt,ordered_candidates)
+            finite_sampler = getattr(backend, "sample_candidate_action_with_metadata", None)
+            if callable(finite_sampler):
+                action, completion, token_ids, old_log_prob, candidate_token_ids, sampling_temperature = finite_sampler(prompt, candidates)
+                samples.append(TrainableActionSample(action, prompt, completion, token_ids, float(old_log_prob), candidate_token_ids, float(sampling_temperature)))
+                continue
             completion, token_ids, old_log_prob = backend.generate_action_with_metadata(prompt)
             try:
                 action=self._parse_action(completion,candidates)

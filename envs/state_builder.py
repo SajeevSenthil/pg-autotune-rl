@@ -31,11 +31,11 @@ class StateBuilder:
     def get_table_statistics(self, conn: Any) -> list[dict[str, Any]]:
         rows = self._query(conn, """
             SELECT relname, n_live_tup, n_dead_tup, seq_scan, idx_scan,
-                   n_tup_ins, n_tup_upd, n_tup_del
+                   n_tup_ins, n_tup_upd, n_tup_del, n_mod_since_analyze
             FROM pg_stat_user_tables
             ORDER BY relname
         """)
-        fields = ("table", "live_rows", "dead_rows", "sequential_scans", "index_scans", "inserts", "updates", "deletes")
+        fields = ("table", "live_rows", "dead_rows", "sequential_scans", "index_scans", "inserts", "updates", "deletes", "modifications_since_analyze")
         return [dict(zip(fields, row)) for row in rows]
 
     def get_query_statistics(self, conn: Any) -> list[dict[str, Any]]:
@@ -77,9 +77,11 @@ class StateBuilder:
         index is worthwhile from workload/query statistics.
         """
         rows = self._query(conn, """
-            SELECT table_name, column_name
-            FROM information_schema.columns
-            WHERE table_schema = 'public'
+            SELECT columns.table_name, columns.column_name
+            FROM information_schema.columns AS columns
+            JOIN pg_stat_user_tables AS tables ON tables.schemaname = columns.table_schema
+                                              AND tables.relname = columns.table_name
+            WHERE columns.table_schema = 'public'
               AND data_type NOT IN ('bytea', 'json', 'jsonb', 'tsvector')
             ORDER BY table_name, ordinal_position
         """)
@@ -110,7 +112,7 @@ def state_to_prompt(state: Mapping[str, Any], max_tokens: int = 760) -> str:
         "PostgreSQL tuning observation. Return only one safe JSON action from the provided candidates.",
         f"Cache: hit ratio {float(cache.get('cache_hit_ratio', 0.0)):.1%}; reads={cache.get('blocks_read', 0)}; hits={cache.get('blocks_hit', 0)}.",
         "Tables: " + "; ".join(
-            f"{item.get('table')} rows≈{item.get('live_rows', 0)} dead≈{item.get('dead_rows', 0)} seq={item.get('sequential_scans', 0)} idx={item.get('index_scans', 0)}"
+            f"{item.get('table')} rows≈{item.get('live_rows', 0)} dead≈{item.get('dead_rows', 0)} mod={item.get('modifications_since_analyze', 0)} seq={item.get('sequential_scans', 0)} idx={item.get('index_scans', 0)}"
             for item in state.get("table_statistics", [])[:15]
         ),
         "Indexes: " + ", ".join(f"{item.get('table')}.{item.get('index')}" for item in state.get("indexes", [])[:30]),

@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-train = ["torch>=2.4", "transformers>=4.45", "peft>=0.13"]
+train = ["torch>=2.4", "transformers>=4.45", "peft>=0.13", "accelerate>=0.26"]
 
 [tool.setuptools]
 packages = ["envs", "reward", "agent", "agent.policies", "baselines"]
