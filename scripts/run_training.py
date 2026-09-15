@@ -54,8 +54,6 @@ def _progress_reporter(total_episodes: int):
 
 def _load_yaml(path: Path) -> dict:
     """Read the project's flat YAML configuration without requiring PyYAML in dry-run."""
-    started_at = datetime.now(timezone.utc)
-    started_timer = time.monotonic()
     try:
         import yaml
         return yaml.safe_load(path.read_text()) or {}
@@ -97,6 +95,8 @@ def main() -> None:
     parser=argparse.ArgumentParser(); parser.add_argument("--model",choices=("qwen","glm"),required=True); parser.add_argument("--trainer",choices=("grpo","ppo"),default="grpo"); parser.add_argument("--episodes",type=int); parser.add_argument("--dry-run",action="store_true"); parser.add_argument("--output-dir", type=Path); args=parser.parse_args()
     if args.dry_run and args.output_dir:
         parser.error("--output-dir is reserved for real experiment artifacts; omit --dry-run")
+    started_at = datetime.now(timezone.utc)
+    started_timer = time.monotonic()
     cfg=_load_yaml(Path(f"configs/train_{args.trainer}.yaml")); episodes=args.episodes or int(cfg["episodes"])
     env_cfg=EnvironmentConfig(**_load_yaml(Path("configs/env.yaml"))); policy=_DryRunPolicy() if args.dry_run else (QwenPolicy() if args.model=="qwen" else GLMPolicy()); base_env=_DryRunEnv() if args.dry_run else PostgresEnv(env_cfg); env=RecordingEnv(base_env) if args.output_dir else base_env
     try:
